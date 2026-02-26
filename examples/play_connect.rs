@@ -60,7 +60,15 @@ async fn main() -> Result<(), Error> {
     );
 
     let (spirc, spirc_task) =
-        Spirc::new(connect_config, session.clone(), credentials, player, mixer).await?;
+        Spirc::new(
+            connect_config,
+            session.clone(),
+            credentials,
+            player,
+            mixer,
+            Default::default(),
+        )
+        .await?;
 
     // these calls can be seen as "queued"
     spirc.activate()?;
