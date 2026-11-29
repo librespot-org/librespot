@@ -77,6 +77,37 @@ impl Deref for AudioPacketPosition {
 pub trait AudioDecoder {
     fn seek(&mut self, position_ms: u32) -> Result<u32, DecoderError>;
     fn next_packet(&mut self) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>>;
+
+    /// Seek to an exact 0-based PCM frame index at [`crate::SAMPLE_RATE`],
+    /// relative to the start of the track (independent of container
+    /// `start_ts`).
+    ///
+    /// Returns the actual track-relative frame index positioned at. This may
+    /// differ from `target_frame` if the request is clamped to EOF (when track
+    /// duration is known, after which [`Self::next_packet`] returns
+    /// `Ok(None)`), if corrupted packets are skipped, or if the decoder falls
+    /// back to millisecond seeking. When track duration is unknown and the
+    /// container cannot seek past EOF, an error may be returned.
+    ///
+    /// Decoders that do not support sample-accurate seeking (such as
+    /// passthrough decoders) fall back to millisecond seeking with
+    /// round-to-nearest conversion.
+    fn seek_exact(&mut self, target_frame: u64) -> Result<u64, DecoderError> {
+        let rate = u128::from(crate::SAMPLE_RATE);
+        let position_ms =
+            ((u128::from(target_frame) * 1000 + rate / 2) / rate).min(u128::from(u32::MAX)) as u32;
+        let actual_ms = self.seek(position_ms)?;
+        Ok(((u128::from(actual_ms) * rate + 500) / 1000) as u64)
+    }
+
+    /// Current track-relative stream position in 0-based PCM frames at
+    /// [`crate::SAMPLE_RATE`] (the frame index of the next sample to be
+    /// returned by [`Self::next_packet`]).
+    ///
+    /// Returns `None` for decoders that do not track frame-accurate positions.
+    fn position_frames(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl From<DecoderError> for librespot_core::error::Error {
