@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- [playback] Keep a cached file whose audio key Spotify refused, and stop the load with `AudioKeyUnavailable`, instead of removing the file as broken, downloading it again and asking for the refused key once more
+
 ### Added
 
 - [connect] Add method `add_to_queue` to `Spirc` to add tracks, episodes, albums and playlists to the queue
