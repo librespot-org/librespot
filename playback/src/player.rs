@@ -499,7 +499,8 @@ impl Player {
 
             // TODO: it would be neat if we could watch for added or modified files in the
             // specified directories, and dynamically update the lookup. Currently, a new player
-            // must be created for any new local files to be playable.
+            // must be created for any new local files to be playable. That rescan reads only the
+            // files added or changed since the last one in this process.
             let local_file_lookup =
                 create_local_file_lookup(config.local_file_directories.as_slice());
 

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- [playback] Read each local file once per process, and again only when its size or modification time changes, instead of reading every file in `PlayerConfig::local_file_directories` each time a player is created; and read at most 2 MiB of a file past its leading tags, so a file whose audio can't be found, such as a video, is no longer searched to its end
 - [connect] Picking a track in a list plays that track: an empty `track_uri` (or `track_uid`) sent next to the one that identifies the track is ignored, instead of failing to resolve and playing the first track of the context
 
 ### Added
