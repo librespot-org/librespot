@@ -9,10 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- [protocol] Fix `connect::DeviceInfo::device_aliases` map key type from `String` back to `u32` to match Spotify's wire schema (regression from #1424) (breaking)
 - [connect] Picking a track in a list plays that track: an empty `track_uri` (or `track_uid`) sent next to the one that identifies the track is ignored, instead of failing to resolve and playing the first track of the context
 
 ### Added
 
+- [protocol] Update `connect.proto`, `extension_kind.proto`, `automix_mode.proto`, and `cuepoints.proto` and add playlist mixing/transition protobuf definitions from Spotify 1.3.4.258
 - [docs] Document Android NDK context initialization requirement for Rodio/CPAL audio backend
 - [core] Add `Cache::with_memory_credentials` to keep credentials in memory instead of a file, for applications that store them in their own protected store
 - [connect] Add method `add_to_queue` to `Spirc` to add tracks, episodes, albums and playlists to the queue
