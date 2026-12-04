@@ -167,6 +167,32 @@ pub(super) enum SpircPlayStatus {
     },
 }
 
+/// Snapshot of the local playback state, taken when a [`Spirc`](crate::Spirc) shuts down
+/// unexpectedly (e.g. the session was invalidated by a keep-alive timeout).
+///
+/// The player keeps playing on its own while the connection is gone. When a new `Spirc` is
+/// created for the reconnection it uses this snapshot to adopt the still running playback
+/// instead of reloading the track at the (stale) position reported by the server, which
+/// would otherwise cause an audible jump.
+#[derive(Debug, Clone)]
+pub struct ResumeState {
+    /// uri of the track that was loaded in the player
+    pub track_uri: String,
+    /// play request id the player uses for events of this track
+    pub play_request_id: u64,
+    /// duration of the track in ms, `0` if unknown
+    pub duration_ms: u32,
+    /// playback position at `timestamp_ms`
+    pub position_ms: u32,
+    /// time (in the session adjusted unix ms) the position was taken
+    pub timestamp_ms: i64,
+    /// whether the player was playing (`true`) or paused (`false`)
+    pub was_playing: bool,
+}
+
+/// Shared handle that carries a [`ResumeState`] from a shut down `Spirc` to the next one.
+pub type ResumeStateHandle = std::sync::Arc<std::sync::Mutex<Option<ResumeState>>>;
+
 #[cfg(test)]
 mod tests {
     use super::*;

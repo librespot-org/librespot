@@ -22,7 +22,7 @@ A basic example in which the `Spirc` and `SpircTask` is used can be found here:
 ```rust
 use std::{future::Future, thread};
 
-use librespot_connect::{ConnectConfig, Spirc};
+use librespot_connect::{ConnectConfig, ResumeStateHandle, Spirc};
 use librespot_core::{authentication::Credentials, Error, Session, SessionConfig};
 use librespot_playback::{
     audio_backend, mixer,
@@ -55,7 +55,9 @@ async fn create_basic_spirc() -> Result<(), Error> {
         session,
         credentials,
         player,
-        mixer(MixerConfig::default())?
+        mixer(MixerConfig::default())?,
+        // shared playback snapshot, lets a reconnected Spirc continue the running playback
+        ResumeStateHandle::default(),
     ).await?;
 
     Ok(())

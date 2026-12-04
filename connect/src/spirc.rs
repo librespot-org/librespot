@@ -11,7 +11,7 @@ use crate::{
         session::UserAttributes,
         spclient::TransferRequest,
     },
-    model::{LoadRequest, PlayingTrack, SpircPlayStatus},
+    model::{LoadRequest, PlayingTrack, ResumeState, ResumeStateHandle, SpircPlayStatus},
     playback::{
         mixer::Mixer,
         player::{Player, PlayerEvent, PlayerEventChannel, QueueTrack},
@@ -112,6 +112,9 @@ struct SpircTask {
     update_state: bool,
 
     spirc_id: usize,
+
+    /// shared snapshot of the local playback, preserved across reconnections
+    resume_state: ResumeStateHandle,
 }
 
 static SPIRC_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -164,6 +167,7 @@ impl Spirc {
         credentials: Credentials,
         player: Arc<Player>,
         mixer: Arc<dyn Mixer>,
+        resume_state: ResumeStateHandle,
     ) -> Result<(Spirc, impl Future<Output = ()>), Error> {
         fn extract_connection_id(msg: Message) -> Result<String, Error> {
             let connection_id = msg
@@ -263,6 +267,7 @@ impl Spirc {
             update_state: false,
 
             spirc_id,
+            resume_state,
         };
 
         let spirc = Spirc { commands: cmd_tx };
@@ -608,6 +613,7 @@ impl SpircTask {
 
         if !self.shutdown && self.connect_state.is_active() {
             warn!("unexpected shutdown");
+            self.store_resume_state();
             if let Err(why) = self.handle_disconnect().await {
                 error!("error during disconnecting: {why}")
             }
@@ -719,6 +725,7 @@ impl SpircTask {
             SpircCommand::Shutdown => {
                 trace!("Received SpircCommand::Shutdown");
                 self.handle_pause();
+                self.clear_resume_state();
                 self.handle_disconnect().await?;
                 self.shutdown = true;
                 if let Some(rx) = self.commands.as_mut() {
@@ -951,7 +958,10 @@ impl SpircTask {
         use protobuf::Message;
 
         match TransferState::parse_from_bytes(&cluster.transfer_data) {
-            Ok(transfer_state) => self.handle_transfer(transfer_state)?,
+            Ok(transfer_state) => {
+                let resume_state = self.take_resume_state();
+                self.handle_transfer(transfer_state, resume_state)?
+            }
             Err(why) => error!("failed to take over control: {why}"),
         }
 
@@ -1088,7 +1098,7 @@ impl SpircTask {
             }
             // modification and update of the connect_state
             Transfer(transfer) => {
-                self.handle_transfer(transfer.data.expect("by condition checked"))?;
+                self.handle_transfer(transfer.data.expect("by condition checked"), None)?;
                 return self.notify().await;
             }
             Play(mut play) => {
@@ -1185,7 +1195,16 @@ impl SpircTask {
         Ok(())
     }
 
-    fn handle_transfer(&mut self, mut transfer: TransferState) -> Result<(), Error> {
+    /// Handles a transfer of playback to this device.
+    ///
+    /// `resume_state` is only provided when the transfer is the automatic take over after a
+    /// reconnection. If the player is still playing the track from the transfer, the running
+    /// playback is adopted without reloading the track, see [`Self::try_resume_playback`].
+    fn handle_transfer(
+        &mut self,
+        mut transfer: TransferState,
+        resume_state: Option<ResumeState>,
+    ) -> Result<(), Error> {
         let mut ctx_uri = match transfer.current_session.context.uri {
             None => Err(SpircError::NoUri("transfer context"))?,
             // can apparently happen when a state is transferred and was started with "uris" via the api
@@ -1271,7 +1290,12 @@ impl SpircTask {
             _ => 0,
         };
 
-        let is_playing = !transfer.playback.is_paused();
+        // after a reconnection the server always reports the state as paused, because the
+        // device went offline, so use the local play state instead
+        let is_playing = match &resume_state {
+            Some(resume) => resume.was_playing,
+            None => !transfer.playback.is_paused(),
+        };
 
         if self.connect_state.current_track(|t| t.is_autoplay()) || autoplay {
             if let Some(ctx_uri) = ctx_uri {
@@ -1304,7 +1328,139 @@ impl SpircTask {
             }
         }
 
+        if let Some(resume) = resume_state {
+            if self.try_resume_playback(resume) {
+                return Ok(());
+            }
+        }
+
         self.load_track(is_playing, position.try_into()?)
+    }
+
+    /// Stores a snapshot of the current playback, so that the next spirc can pick it up.
+    fn store_resume_state(&mut self) {
+        let (was_playing, position_ms) = match self.play_status {
+            SpircPlayStatus::Stopped => {
+                self.clear_resume_state();
+                return;
+            }
+            SpircPlayStatus::Playing { .. } | SpircPlayStatus::LoadingPlay { .. } => {
+                (true, self.position())
+            }
+            SpircPlayStatus::Paused { .. } | SpircPlayStatus::LoadingPause { .. } => {
+                (false, self.position())
+            }
+        };
+
+        let Some(play_request_id) = self.play_request_id else {
+            self.clear_resume_state();
+            return;
+        };
+
+        let track_uri = self.connect_state.current_track(|t| t.uri.clone());
+        if track_uri.is_empty() {
+            self.clear_resume_state();
+            return;
+        }
+
+        let resume = ResumeState {
+            track_uri,
+            play_request_id,
+            duration_ms: self.connect_state.player().duration.try_into().unwrap_or(0),
+            position_ms,
+            timestamp_ms: self.now_ms(),
+            was_playing,
+        };
+        debug!("storing resume state: {resume:?}");
+
+        if let Ok(mut guard) = self.resume_state.lock() {
+            *guard = Some(resume);
+        }
+    }
+
+    fn clear_resume_state(&self) {
+        if let Ok(mut guard) = self.resume_state.lock() {
+            *guard = None;
+        }
+    }
+
+    fn take_resume_state(&self) -> Option<ResumeState> {
+        self.resume_state
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+    }
+
+    /// Adopts the playback that is still running in the player, instead of reloading the track.
+    ///
+    /// The player is not stopped when a spirc shuts down unexpectedly, so it continues to play
+    /// (or stays paused) on its own. Reloading the same track would seek the decoder to the
+    /// position reported by the server, which is stale after a reconnection and causes an
+    /// audible jump. Instead we restore the play status and the play request id, so that the
+    /// events of the player are matched again and playback continues seamlessly.
+    ///
+    /// Returns `false` if the snapshot can't be used, in which case the caller should load
+    /// the track as usual.
+    fn try_resume_playback(&mut self, resume: ResumeState) -> bool {
+        if !self
+            .connect_state
+            .current_track(|t| t.uri == resume.track_uri)
+        {
+            debug!(
+                "not resuming playback, transfer track <{}> differs from local track <{}>",
+                self.connect_state.current_track(|t| &t.uri),
+                resume.track_uri
+            );
+            return false;
+        }
+
+        let now = self.now_ms();
+        let position_ms = if resume.was_playing {
+            let elapsed = (now - resume.timestamp_ms).max(0);
+            i64::from(resume.position_ms) + elapsed
+        } else {
+            i64::from(resume.position_ms)
+        };
+
+        // if the track finished while we were disconnected, the EndOfTrack event of the player
+        // was lost with the previous spirc, so we can't adopt the playback
+        if resume.duration_ms > 0 && position_ms >= i64::from(resume.duration_ms) {
+            debug!(
+                "not resuming playback, track <{}> ended while disconnected ({position_ms}ms of {}ms)",
+                resume.track_uri, resume.duration_ms
+            );
+            return false;
+        }
+
+        let Ok(position_ms) = u32::try_from(position_ms) else {
+            return false;
+        };
+
+        info!(
+            "resuming local playback of <{}> at {position_ms}ms without reloading (playing: {})",
+            resume.track_uri, resume.was_playing
+        );
+
+        self.play_request_id = Some(resume.play_request_id);
+        self.play_status = if resume.was_playing {
+            SpircPlayStatus::Playing {
+                nominal_start_time: now - i64::from(position_ms),
+                preloading_of_next_track_triggered: false,
+            }
+        } else {
+            SpircPlayStatus::Paused {
+                position_ms,
+                preloading_of_next_track_triggered: false,
+            }
+        };
+
+        if resume.duration_ms > 0 {
+            self.connect_state.update_duration(resume.duration_ms);
+        }
+        self.connect_state.update_position(position_ms, now);
+        self.connect_state.set_status(&self.play_status);
+
+        true
     }
 
     async fn handle_disconnect(&mut self) -> Result<(), Error> {
