@@ -173,3 +173,40 @@ pub fn get_next_query_separator(url: &str) -> &'static str {
         None => "?",
     }
 }
+
+/// Percent-encodes `segment` so it can be placed in a URL path as a single segment.
+///
+/// Spotify usernames can contain non-ASCII characters (for example `jürgen`), which must
+/// not be sent raw in a request path.
+pub fn encode_path_segment(segment: &str) -> String {
+    // `byte_serialize` encodes a literal `+` as `%2B`, so any `+` in its output stands
+    // for a space, which a path must spell as `%20`.
+    form_urlencoded::byte_serialize(segment.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_path_segment_keeps_plain_usernames() {
+        assert_eq!(encode_path_segment("spotify_user.1-2"), "spotify_user.1-2");
+    }
+
+    #[test]
+    fn encode_path_segment_encodes_non_ascii_and_reserved_characters() {
+        assert_eq!(encode_path_segment("jürgen"), "j%C3%BCrgen");
+        assert_eq!(encode_path_segment("a b+c/d?e#f"), "a%20b%2Bc%2Fd%3Fe%23f");
+    }
+
+    #[test]
+    fn encoded_rootlist_path_is_ascii() {
+        let user = encode_path_segment("jürgen");
+        let uri: http::Uri = format!("https://spclient.example/playlist/v2/user/{user}/rootlist")
+            .parse()
+            .expect("valid uri");
+        assert_eq!(uri.path(), "/playlist/v2/user/j%C3%BCrgen/rootlist");
+    }
+}

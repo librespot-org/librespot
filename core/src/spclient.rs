@@ -678,6 +678,7 @@ impl SpClient {
         playlist_limit: Option<u32>,
         artist_limit: Option<u32>,
     ) -> SpClientResult {
+        let username = util::encode_path_segment(username);
         let mut endpoint = format!("/user-profile-view/v3/profile/{username}");
 
         if playlist_limit.is_some() || artist_limit.is_some() {
@@ -700,6 +701,7 @@ impl SpClient {
     }
 
     pub async fn get_user_followers(&self, username: &str) -> SpClientResult {
+        let username = util::encode_path_segment(username);
         let endpoint = format!("/user-profile-view/v3/profile/{username}/followers");
 
         self.request_as_json(&Method::GET, &endpoint, None, None)
@@ -707,6 +709,7 @@ impl SpClient {
     }
 
     pub async fn get_user_following(&self, username: &str) -> SpClientResult {
+        let username = util::encode_path_segment(username);
         let endpoint = format!("/user-profile-view/v3/profile/{username}/following");
 
         self.request_as_json(&Method::GET, &endpoint, None, None)
@@ -926,7 +929,7 @@ impl SpClient {
 
     pub async fn get_rootlist(&self, from: usize, length: Option<usize>) -> SpClientResult {
         let length = length.unwrap_or(120);
-        let user = self.session().username();
+        let user = util::encode_path_segment(&self.session().username());
         let endpoint = format!(
             "/playlist/v2/user/{user}/rootlist?decorate=revision,attributes,length,owner,capabilities,status_code&from={from}&length={length}"
         );
