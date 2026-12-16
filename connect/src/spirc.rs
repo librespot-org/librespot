@@ -151,6 +151,51 @@ pub struct Spirc {
     commands: mpsc::UnboundedSender<SpircCommand>,
 }
 
+async fn sign_in(session: &Session, credentials: Credentials) -> Result<(), Error> {
+    // The client token needs only the device configuration. Login5 needs both.
+    tokio::try_join!(
+        session.spclient().client_token(),
+        session.connect(credentials, true)
+    )?;
+    session.login5().auth_token().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn connect_starts_access_point_lookup_while_the_client_token_is_pending() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // Hold both HTTP tunnels open without responding. Sequential sign-in
+    // cannot reach the second request. No traffic leaves the loopback proxy.
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = crate::core::SessionConfig {
+        proxy: Some(
+            format!("http://{}", proxy.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+        ),
+        ..Default::default()
+    };
+    let session = Session::new(config, None);
+    let requests = async {
+        let (first, _) = proxy.accept().await.unwrap();
+        let (second, _) = proxy.accept().await.unwrap();
+        let mut lines = String::new();
+        BufReader::new(first).read_line(&mut lines).await.unwrap();
+        BufReader::new(second).read_line(&mut lines).await.unwrap();
+        assert!(lines.contains("CONNECT clienttoken.spotify.com:443 "));
+        assert!(lines.contains("CONNECT apresolve.spotify.com:443 "));
+    };
+    tokio::select! {
+        result = sign_in(&session, Credentials::default()) => panic!("unexpected sign-in result: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), requests) => {
+            result.expect("one sign-in request waited for the other");
+        }
+    }
+}
+
 impl Spirc {
     /// Initializes a new spotify connect device
     ///
@@ -216,14 +261,8 @@ impl Spirc {
             .dealer()
             .handle_for("hm://connect-state/v1/player/command")?;
 
-        // pre-acquire client_token, preventing multiple request while running
-        let _ = session.spclient().client_token().await?;
-
-        // Connect *after* all message listeners are registered
-        session.connect(credentials, true).await?;
-
-        // pre-acquire access_token (we need to be authenticated to retrieve a token)
-        let _ = session.login5().auth_token().await?;
+        // Register every listener before starting the access-point session.
+        sign_in(&session, credentials).await?;
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
