@@ -214,7 +214,21 @@ impl Session {
         let (reusable_credentials, transport) = loop {
             let ap = self.apresolver().resolve("accesspoint").await?;
             info!("Connecting to AP \"{}:{}\"", ap.0, ap.1);
-            match self.connect_inner(&ap, credentials.clone()).await {
+            // A cold start can otherwise spend two full handshake timeouts on
+            // one host. Only shorten the first attempt with a cached login.
+            let connect = self.connect_inner(&ap, credentials.clone());
+            let result = if num_ap_tries == 0
+                && credentials.auth_type
+                    == AuthenticationType::AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS
+                && self.apresolver().has_alternate_ap(&ap)
+            {
+                tokio::time::timeout(Duration::from_millis(1500), connect)
+                    .await
+                    .unwrap_or_else(|_| Err(Error::deadline_exceeded("first access point stalled")))
+            } else {
+                connect.await
+            };
+            match result {
                 Ok(ct) => break ct,
                 Err(e) => {
                     num_ap_tries += 1;
