@@ -32,7 +32,7 @@ use crate::{
         {ConnectConfig, ConnectState},
     },
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::BoxFuture};
 use librespot_protocol::context_page::ContextPage;
 use protobuf::MessageField;
 use std::{
@@ -91,6 +91,7 @@ struct SpircTask {
     user_attributes_mutation: BoxedStreamResult<UserAttributesMutation>,
 
     commands: Option<mpsc::UnboundedReceiver<SpircCommand>>,
+    pending_transfer: Option<BoxFuture<'static, Result<(), Error>>>,
     player_events: Option<PlayerEventChannel>,
 
     context_resolver: ContextResolver,
@@ -249,6 +250,7 @@ impl Spirc {
             user_attributes_update,
             user_attributes_mutation,
             commands: Some(cmd_rx),
+            pending_transfer: None,
             player_events: Some(player_events),
 
             context_resolver: ContextResolver::new(session.clone()),
@@ -454,6 +456,22 @@ impl Spirc {
     }
 }
 
+// The transfer POST can wait for a dealer reply from this same loop.
+// Poll it only in the local command branch so dealer requests can run
+// while later commands stay queued, even across select! cancellations.
+async fn next_command(
+    commands: &mut mpsc::UnboundedReceiver<SpircCommand>,
+    pending_transfer: &mut Option<BoxFuture<'static, Result<(), Error>>>,
+) -> Option<SpircCommand> {
+    if let Some(transfer) = pending_transfer {
+        if let Err(e) = transfer.await {
+            debug!("could not transfer playback: {e}");
+        }
+        *pending_transfer = None;
+    }
+    commands.recv().await
+}
+
 impl SpircTask {
     async fn run(mut self) {
         // simplify unwrapping of received item or parsed result
@@ -544,7 +562,8 @@ impl SpircTask {
                     session_update,
                     match |session_update| self.handle_session_update(session_update)
                 },
-                cmd = async { commands?.recv().await }, if commands.is_some() && self.connect_established => if let Some(cmd) = cmd {
+                cmd = async { next_command(commands?, &mut self.pending_transfer).await },
+                    if commands.is_some() && self.connect_established => if let Some(cmd) = cmd {
                     if let Err(e) = self.handle_command(cmd).await {
                         debug!("could not dispatch command: {e}");
                     }
@@ -726,11 +745,15 @@ impl SpircTask {
                 }
             }
             SpircCommand::Transfer(request) if !self.connect_state.is_active() => {
-                let device_id = self.session.device_id();
-                self.session
-                    .spclient()
-                    .transfer(device_id, device_id, request.as_ref())
-                    .await?;
+                let session = self.session.clone();
+                self.pending_transfer = Some(Box::pin(async move {
+                    let id = session.device_id();
+                    session
+                        .spclient()
+                        .transfer(id, id, request.as_ref())
+                        .await
+                        .map(drop)
+                }));
                 return Ok(());
             }
             SpircCommand::Activate if !self.connect_state.is_active() => {
@@ -1955,5 +1978,38 @@ impl SpircTask {
 impl Drop for SpircTask {
     fn drop(&mut self) {
         debug!("drop Spirc[{}]", self.spirc_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn transfer_allows_dealer_replies_before_the_next_local_command() {
+        let (tx, mut commands) = mpsc::unbounded_channel();
+        tx.send(SpircCommand::Activate).unwrap();
+        let (request, incoming) = tokio::sync::oneshot::channel();
+        let (reply, acknowledged) = tokio::sync::oneshot::channel();
+        let mut transfer: Option<BoxFuture<'static, Result<(), Error>>> = Some(Box::pin(async {
+            request.send(()).unwrap();
+            acknowledged.await.unwrap();
+            Ok(())
+        }));
+
+        tokio::select! {
+            biased;
+            _ = next_command(&mut commands, &mut transfer) => panic!("activation overtook transfer"),
+            result = incoming => {
+                result.unwrap();
+                reply.send(()).unwrap();
+            }
+            _ = std::future::ready(()) => panic!("transfer was not polled"),
+        }
+        assert!(matches!(
+            next_command(&mut commands, &mut transfer).await,
+            Some(SpircCommand::Activate)
+        ));
+        assert!(transfer.is_none());
     }
 }
