@@ -524,6 +524,8 @@ impl AudioFileStreaming {
         let write_file = NamedTempFile::new_in(session.config().tmp_dir.clone())?;
         write_file.as_file().set_len(file_size as u64)?;
 
+        // The reader has its own cursor. Only its Read and Seek implementations
+        // advance it, even when the downloader writes out of order.
         let read_file = write_file.reopen()?;
 
         let (stream_loader_command_tx, stream_loader_command_rx) =
@@ -612,7 +614,6 @@ impl Read for AudioFileStreaming {
 
         drop(download_status);
 
-        self.position = self.read_file.seek(SeekFrom::Start(offset as u64))?;
         let read_len = min(length, available_length);
         let read_len = self.read_file.read(&mut output[..read_len])?;
 
@@ -683,5 +684,60 @@ impl Seek for AudioFile {
             AudioFile::Cached(ref mut file) => file.seek(pos),
             AudioFile::Streaming(ref mut file) => file.seek(pos),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn stream(file: &NamedTempFile, size: usize) -> AudioFileStreaming {
+        let mut downloaded = RangeSet::new();
+        downloaded.add_range(&Range::new(0, size));
+        AudioFileStreaming {
+            read_file: file.reopen().unwrap(),
+            position: 0,
+            stream_loader_command_tx: mpsc::unbounded_channel().0,
+            shared: Arc::new(AudioFileShared {
+                cdn_url: String::new(),
+                file_size: size,
+                bytes_per_second: 20000,
+                cond: Condvar::new(),
+                download_status: Mutex::new(AudioFileDownloadStatus {
+                    requested: RangeSet::new(),
+                    downloaded,
+                }),
+                download_streaming: AtomicBool::new(true),
+                download_slots: Semaphore::new(1),
+                ping_time_ms: AtomicUsize::new(0),
+                read_position: AtomicUsize::new(0),
+                throughput: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    #[test]
+    fn reads_follow_the_reader_even_when_the_writer_seeks() -> io::Result<()> {
+        let mut writer = NamedTempFile::new()?;
+        writer.write_all(b"abcdefgh")?;
+        let mut reader = stream(&writer, 8);
+        let mut buf = [0; 3];
+        reader.read_exact(&mut buf)?;
+        assert_eq!(&buf, b"abc");
+        writer.seek(SeekFrom::Start(6))?;
+        writer.write_all(b"GH")?;
+        reader.read_exact(&mut buf)?;
+        assert_eq!(&buf, b"def");
+        assert_eq!(reader.read(&mut buf)?, 2);
+        assert_eq!(&buf[..2], b"GH");
+        assert_eq!(reader.read(&mut buf)?, 0);
+        reader.seek(SeekFrom::Current(-4))?;
+        reader.read_exact(&mut buf)?;
+        assert_eq!(&buf, b"efG");
+        reader.rewind()?;
+        reader.read_exact(&mut buf)?;
+        assert_eq!(&buf, b"abc");
+        Ok(())
     }
 }
