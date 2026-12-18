@@ -767,6 +767,17 @@ enum PlayerState {
 }
 
 impl PlayerState {
+    fn has_track(&self, requested: &SpotifyUri) -> bool {
+        use self::PlayerState::*;
+        match self {
+            Loading { track_id, .. }
+            | Playing { track_id, .. }
+            | Paused { track_id, .. }
+            | EndOfTrack { track_id, .. } => track_id == requested,
+            Stopped | Invalid => false,
+        }
+    }
+
     fn is_playing(&self) -> bool {
         use self::PlayerState::*;
         match *self {
@@ -2209,27 +2220,8 @@ impl PlayerInternal {
             }
         }
 
-        if let PlayerState::Playing {
-            track_id: current_track_id,
-            ..
-        }
-        | PlayerState::Paused {
-            track_id: current_track_id,
-            ..
-        }
-        | PlayerState::EndOfTrack {
-            track_id: current_track_id,
-            ..
-        } = &self.state
-        {
-            if *current_track_id == track_id {
-                // we already have the requested track loaded.
-                preload_track = false;
-            }
-        }
-
         // schedule the preload of the current track if desired.
-        if preload_track {
+        if preload_track && !self.state.has_track(&track_id) {
             let loader = self.load_track(track_id.clone(), 0);
             self.preload = PlayerPreload::Loading {
                 track_id,
@@ -2707,5 +2699,26 @@ where
 
     fn byte_len(&self) -> Option<u64> {
         Some(self.length)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preload_skips_the_current_load_but_allows_the_next_track() {
+        let current = SpotifyUri::from_uri("spotify:track:0000000000000000000001").unwrap();
+        let next = SpotifyUri::from_uri("spotify:track:0000000000000000000002").unwrap();
+        let loading = PlayerState::Loading {
+            track_id: current.clone(),
+            play_request_id: 1,
+            start_playback: true,
+            loader: Box::pin(futures_util::future::pending()),
+        };
+
+        assert!(loading.has_track(&current));
+        assert!(!loading.has_track(&next));
+        assert!(!PlayerState::Stopped.has_track(&current));
     }
 }
