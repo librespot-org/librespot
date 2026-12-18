@@ -244,7 +244,7 @@ impl Sink for RodioSink {
         let samples = packet
             .samples()
             .map_err(|e| RodioError::Samples(e.to_string()))?;
-        let samples_f32: &[f32] = &converter.f64_to_f32(samples);
+        let samples_f32 = converter.f64_to_f32(samples);
         let source = rodio::buffer::SamplesBuffer::new(
             NUM_CHANNELS as cpal::ChannelCount,
             SAMPLE_RATE,
