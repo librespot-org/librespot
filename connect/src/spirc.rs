@@ -726,11 +726,17 @@ impl SpircTask {
                 }
             }
             SpircCommand::Transfer(request) if !self.connect_state.is_active() => {
-                let device_id = self.session.device_id();
-                self.session
-                    .spclient()
-                    .transfer(device_id, device_id, request.as_ref())
-                    .await?;
+                let session = self.session.clone();
+                self.session.spawn(async move {
+                    let device_id = session.device_id();
+                    if let Err(e) = session
+                        .spclient()
+                        .transfer(device_id, device_id, request.as_ref())
+                        .await
+                    {
+                        warn!("could not transfer playback: {e}");
+                    }
+                });
                 return Ok(());
             }
             SpircCommand::Activate if !self.connect_state.is_active() => {
