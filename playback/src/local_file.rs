@@ -48,29 +48,195 @@ struct LocalFileIndex(HashMap<PathBuf, IndexedFile>);
 
 static INDEX: LazyLock<Mutex<LocalFileIndex>> = LazyLock::new(Default::default);
 
+/// How far a file's length may be from the one a playlist lists. The URI of a
+/// file here holds its whole seconds, and Spotify's can be rounded up.
+const DURATION_TOLERANCE: Duration = Duration::from_secs(1);
+
+/// The artist, album and title of a `spotify:local:` URI as text: decoded, as
+/// clients differ in what they percent-encode (`*` or `%2A`), and without the
+/// blanks around them, which Spotify drops from a file's tags.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Names {
+    artist: String,
+    album_title: String,
+    track_title: String,
+}
+
+impl Names {
+    fn of(uri: &SpotifyUri) -> Option<(Self, Duration)> {
+        let SpotifyUri::Local {
+            artist,
+            album_title,
+            track_title,
+            duration,
+        } = uri
+        else {
+            return None;
+        };
+        let names = Self {
+            artist: plain_text(artist),
+            album_title: plain_text(album_title),
+            track_title: plain_text(track_title),
+        };
+        Some((names, *duration))
+    }
+}
+
+/// A part of a `spotify:local:` URI, decoded and trimmed.
+fn plain_text(part: &str) -> String {
+    // A raw `&` or `=` would split the part in two; it means itself here.
+    let part = part.replace('&', "%26").replace('=', "%3D");
+    let text: String = form_urlencoded::parse(part.as_bytes())
+        .map(|(text, _)| text)
+        .collect();
+    trimmed(&text).to_owned()
+}
+
+/// `text` without the blanks around it, or the NULs that pad some tags.
+fn trimmed(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || c == '\0')
+}
+
 /// The local files the player can play, by the `spotify:local:` URI each
 /// one is known by in a playlist.
 #[derive(Default)]
-pub struct LocalFileLookup(HashMap<SpotifyUri, PathBuf>);
+pub struct LocalFileLookup {
+    files: HashMap<SpotifyUri, PathBuf>,
+    /// The URIs in `files` by their names, for a playlist entry none of them
+    /// is written exactly like.
+    names: HashMap<Names, Vec<SpotifyUri>>,
+}
 
 impl LocalFileLookup {
-    /// The file a `spotify:local:` URI plays from.
+    fn insert(&mut self, uri: SpotifyUri, path: PathBuf) {
+        if self.files.insert(uri.clone(), path).is_none() {
+            if let Some((names, _)) = Names::of(&uri) {
+                self.names.entry(names).or_default().push(uri);
+            }
+        }
+    }
+
+    /// The file a `spotify:local:` URI plays from: the one with that URI, or
+    /// else the only one with the same artist, album and title that is at
+    /// most a second longer or shorter. When several are, none is returned,
+    /// rather than a guess.
     pub fn get(&self, uri: &SpotifyUri) -> Option<&Path> {
-        self.0.get(uri).map(PathBuf::as_path)
+        self.files
+            .get(uri)
+            .or_else(|| match self.close_to(uri).as_slice() {
+                [only] => self.files.get(*only),
+                _ => None,
+            })
+            .map(PathBuf::as_path)
+    }
+
+    /// The URIs of the files with the names of `uri` and about its length.
+    fn close_to(&self, uri: &SpotifyUri) -> Vec<&SpotifyUri> {
+        let Some((names, duration)) = Names::of(uri) else {
+            return Vec::new();
+        };
+        self.names
+            .get(&names)
+            .into_iter()
+            .flatten()
+            .filter(|found| {
+                Names::of(found)
+                    .is_some_and(|(_, found)| found.abs_diff(duration) <= DURATION_TOLERANCE)
+            })
+            .collect()
+    }
+
+    /// For the log: how the file closest to `uri` differs from it, or `None`
+    /// when a file has exactly that URI or none comes close.
+    pub(crate) fn difference(&self, uri: &SpotifyUri) -> Option<String> {
+        if self.files.contains_key(uri) {
+            return None;
+        }
+
+        let close = self.close_to(uri);
+        if close.len() > 1 {
+            return Some(format!(
+                "{} files have the same artist, album and title and about the same length",
+                close.len()
+            ));
+        }
+
+        let (wanted, wanted_duration) = Names::of(uri)?;
+        self.files
+            .iter()
+            .filter_map(|(found_uri, path)| {
+                let (found, duration) = Names::of(found_uri)?;
+                let title = found.track_title == wanted.track_title;
+                let artist = found.artist == wanted.artist;
+                let album = found.album_title == wanted.album_title;
+                let length = duration.abs_diff(wanted_duration);
+                // Something must tell the file is the song that was meant.
+                let related = (title && !wanted.track_title.is_empty())
+                    || (artist && album && !wanted.artist.is_empty() && length.is_zero());
+                let score = (
+                    u8::from(title) * 2 + u8::from(artist) + u8::from(album),
+                    std::cmp::Reverse(length),
+                );
+                related.then_some((score, path, found_uri))
+            })
+            .max_by(|(a, path_a, _), (b, path_b, _)| a.cmp(b).then(path_b.cmp(path_a)))
+            .map(|(_, path, found)| {
+                format!("{} differs in {}", path.display(), differences(uri, found))
+            })
     }
 
     /// Every file found, with its URI, in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (&SpotifyUri, &Path)> {
-        self.0.iter().map(|(uri, path)| (uri, path.as_path()))
+        self.files.iter().map(|(uri, path)| (uri, path.as_path()))
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.files.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.files.is_empty()
     }
+}
+
+/// The parts in which two `spotify:local:` URIs differ, as they are written.
+fn differences(listed: &SpotifyUri, file: &SpotifyUri) -> String {
+    let (
+        SpotifyUri::Local {
+            artist,
+            album_title,
+            track_title,
+            duration,
+        },
+        SpotifyUri::Local {
+            artist: file_artist,
+            album_title: file_album_title,
+            track_title: file_track_title,
+            duration: file_duration,
+        },
+    ) = (listed, file)
+    else {
+        return "type".to_owned();
+    };
+
+    let mut parts = Vec::new();
+    for (name, listed, file) in [
+        ("artist", artist, file_artist),
+        ("album", album_title, file_album_title),
+        ("title", track_title, file_track_title),
+    ] {
+        if listed != file {
+            parts.push(format!("{name} (listed \"{listed}\", file \"{file}\")"));
+        }
+    }
+    if duration != file_duration {
+        parts.push(format!(
+            "length (listed {} s, file {} s)",
+            duration.as_secs(),
+            file_duration.as_secs()
+        ));
+    }
+    parts.join(", ")
 }
 
 /// Finds the playable files in `directories` and their subdirectories, as
@@ -94,7 +260,7 @@ impl LocalFileIndex {
         directories: &[PathBuf],
         mut read: impl FnMut(&Path, &str) -> Result<SpotifyUri, Error>,
     ) -> LocalFileLookup {
-        let mut lookup = LocalFileLookup(HashMap::new());
+        let mut lookup = LocalFileLookup::default();
         let mut seen = HashSet::new();
 
         for path in directories {
@@ -144,7 +310,7 @@ impl LocalFileIndex {
                 if SUPPORTED_FILE_EXTENSIONS.contains(&lowercase_extension.as_str()) {
                     seen.insert(path.clone());
                     if let Some(uri) = self.uri_of(&path, file_extension, read) {
-                        accumulator.0.insert(uri, path);
+                        accumulator.insert(uri, path);
                     }
                 }
             }
@@ -302,10 +468,23 @@ fn leading_tags_len(file: &mut (impl Read + Seek), len: u64) -> io::Result<u64> 
 }
 
 fn get_uri_from_file(audio_path: &Path, file_extension: &str) -> Result<SpotifyUri, Error> {
-    uri_from_source(Box::new(BoundedFile::open(audio_path)?), file_extension)
+    let file_name = audio_path
+        .file_stem()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    uri_from_source(
+        Box::new(BoundedFile::open(audio_path)?),
+        file_extension,
+        &file_name,
+    )
 }
 
-fn uri_from_source(src: Box<dyn MediaSource>, file_extension: &str) -> Result<SpotifyUri, Error> {
+/// The URI of the file `src` reads, named `file_name` without its extension.
+fn uri_from_source(
+    src: Box<dyn MediaSource>,
+    file_extension: &str,
+    file_name: &str,
+) -> Result<SpotifyUri, Error> {
     let mss = MediaSourceStream::new(src, Default::default());
 
     let mut hint = Hint::new();
@@ -328,7 +507,7 @@ fn uri_from_source(src: Box<dyn MediaSource>, file_extension: &str) -> Result<Sp
         Some(metadata_rev.tags().to_vec())
     }
 
-    for tag in get_tags(&mut probed).ok_or(Error::internal("Failed to probe audio tags"))? {
+    for tag in get_tags(&mut probed).unwrap_or_default() {
         if let Some(std_key) = tag.std_key {
             match std_key {
                 StandardTagKey::Album => {
@@ -345,6 +524,14 @@ fn uri_from_source(src: Box<dyn MediaSource>, file_extension: &str) -> Result<Sp
                 }
             }
         }
+    }
+
+    // Spotify lists a file without a title under its file name.
+    if track_title
+        .as_deref()
+        .is_none_or(|title| trimmed(title).is_empty())
+    {
+        track_title = Some(file_name.to_owned());
     }
 
     let first_track = probed
@@ -451,7 +638,7 @@ mod tests {
         let mut index = LocalFileIndex::default();
 
         let lookup = index.scan(&dirs, read);
-        assert_eq!(lookup.0.len(), 2);
+        assert_eq!(lookup.len(), 2);
         assert_eq!(reads.borrow().len(), 2);
 
         // Nothing changed: nothing is read, and the lookup is the same.
@@ -478,7 +665,7 @@ mod tests {
             read_now,
             vec![sub.join("three.mp3"), folder.0.join("one.mp3")]
         );
-        assert_eq!(lookup.0.len(), 3);
+        assert_eq!(lookup.len(), 3);
         assert_eq!(lookup.get(&local("one", 3)), None);
         assert!(lookup.get(&local("one, retagged", 13)).is_some());
         assert!(lookup.get(&local("three", 5)).is_some());
@@ -488,7 +675,7 @@ mod tests {
         reads.borrow_mut().clear();
         let lookup = index.scan(&dirs, read);
         assert!(reads.borrow().is_empty());
-        assert_eq!(lookup.0.len(), 2);
+        assert_eq!(lookup.len(), 2);
         assert_eq!(lookup.get(&local("two", 3)), None);
         assert!(!index.0.contains_key(&sub.join("two.flac")));
 
@@ -518,8 +705,8 @@ mod tests {
         let dirs = [folder.0.clone()];
         let mut index = LocalFileIndex::default();
 
-        assert!(index.scan(&dirs, read).0.is_empty());
-        assert!(index.scan(&dirs, read).0.is_empty());
+        assert!(index.scan(&dirs, read).is_empty());
+        assert!(index.scan(&dirs, read).is_empty());
         assert_eq!(reads.load(Ordering::Relaxed), 1);
     }
 
@@ -539,7 +726,7 @@ mod tests {
         index.scan(std::slice::from_ref(&first.0), read);
         index.scan(std::slice::from_ref(&second.0), read);
         let lookup = index.scan(&[first.0.clone(), second.0.clone()], read);
-        assert_eq!(lookup.0.len(), 2);
+        assert_eq!(lookup.len(), 2);
         assert_eq!(reads.load(Ordering::Relaxed), 2);
     }
 
@@ -601,7 +788,8 @@ mod tests {
     fn read_counted(path: &Path, extension: &str) -> (Result<SpotifyUri, Error>, usize) {
         let read = Arc::new(AtomicUsize::new(0));
         let source = Counted(BoundedFile::open(path).unwrap(), Arc::clone(&read));
-        let uri = uri_from_source(Box::new(source), extension);
+        let name = path.file_stem().unwrap().to_string_lossy();
+        let uri = uri_from_source(Box::new(source), extension, &name);
         (uri, read.load(Ordering::Relaxed))
     }
 
@@ -654,6 +842,124 @@ mod tests {
         let (uri, read) = read_counted(&path, "mp4");
         assert!(uri.is_err());
         assert!(read as u64 <= READ_BUDGET, "read {read} bytes");
+    }
+
+    fn uri(uri: &str) -> SpotifyUri {
+        SpotifyUri::from_uri(uri).unwrap()
+    }
+
+    fn lookup(files: &[(&str, &str)]) -> LocalFileLookup {
+        let mut lookup = LocalFileLookup::default();
+        for (file, path) in files {
+            lookup.insert(uri(file), PathBuf::from(path));
+        }
+        lookup
+    }
+
+    #[test]
+    fn a_length_rounded_up_a_blank_and_an_escaped_asterisk_still_match() {
+        let lookup = lookup(&[
+            ("spotify:local:Artist:Album:Song:99", "song.mp3"),
+            (
+                "spotify:local:Artist:Album:Choir+Sample+:30",
+                "choir sample.mp3",
+            ),
+            ("spotify:local:Artist:Album:S***+%7E:40", "stars.mp3"),
+        ]);
+        for (listed, path) in [
+            ("spotify:local:Artist:Album:Song:100", "song.mp3"),
+            ("spotify:local:Artist:Album:Song:98", "song.mp3"),
+            (
+                "spotify:local:Artist:Album:Choir+Sample:30",
+                "choir sample.mp3",
+            ),
+            (
+                "spotify:local:Artist:Album:Choir%20Sample:31",
+                "choir sample.mp3",
+            ),
+            ("spotify:local:Artist:Album:S%2A%2a%2A+~:40", "stars.mp3"),
+        ] {
+            assert_eq!(lookup.get(&uri(listed)), Some(Path::new(path)), "{listed}");
+        }
+        for listed in [
+            "spotify:local:Artist:Album:Song:101",
+            "spotify:local:Artist:Album:Song:97",
+            "spotify:local::Album:Song:99",
+            "spotify:local:Artist::Song:99",
+            "spotify:local:Artist:Album:song:99",
+            "spotify:local:Artist:Album:S:40",
+        ] {
+            assert_eq!(lookup.get(&uri(listed)), None, "{listed}");
+        }
+        // A raw `&` or `=` is part of a name, not a separator.
+        assert_eq!(plain_text("Fred+V+&+Grafix=1"), "Fred V & Grafix=1");
+        assert_eq!(plain_text("=a&b"), "=a&b");
+    }
+
+    #[test]
+    fn an_exact_match_wins_and_several_close_ones_match_nothing() {
+        let lookup = lookup(&[
+            ("spotify:local:Artist:Album:Song:99", "a.mp3"),
+            ("spotify:local:Artist:Album:Song:100", "b.mp3"),
+            ("spotify:local:Artist:Album:Song+:100", "c.mp3"),
+            ("spotify:local:Artist:Album:Song:102", "d.mp3"),
+        ]);
+        for (listed, path) in [
+            ("spotify:local:Artist:Album:Song:99", "a.mp3"),
+            ("spotify:local:Artist:Album:Song:100", "b.mp3"),
+            ("spotify:local:Artist:Album:Song+:100", "c.mp3"),
+            ("spotify:local:Artist:Album:Song:98", "a.mp3"),
+            ("spotify:local:Artist:Album:Song:103", "d.mp3"),
+        ] {
+            assert_eq!(lookup.get(&uri(listed)), Some(Path::new(path)), "{listed}");
+            assert_eq!(
+                lookup.difference(&uri(listed)).is_none(),
+                lookup.files.contains_key(&uri(listed)),
+                "{listed}"
+            );
+        }
+        let between = uri("spotify:local:Artist:Album:Song:101");
+        assert_eq!(lookup.get(&between), None);
+        assert!(lookup.difference(&between).unwrap().starts_with("3 files"));
+    }
+
+    #[test]
+    fn the_log_names_the_parts_in_which_the_closest_file_differs() {
+        let lookup = lookup(&[
+            ("spotify:local:Artist:Album:Song:99", "song.mp3"),
+            ("spotify:local:Artist:Other:Song:140", "live.mp3"),
+        ]);
+        assert_eq!(
+            lookup
+                .difference(&uri("spotify:local:Artist:Album:Song:120"))
+                .as_deref(),
+            Some("song.mp3 differs in length (listed 120 s, file 99 s)")
+        );
+        assert_eq!(
+            lookup
+                .difference(&uri("spotify:local:Artist:Album:Song+(Mix):99"))
+                .as_deref(),
+            Some("song.mp3 differs in title (listed \"Song+(Mix)\", file \"Song\")")
+        );
+        assert_eq!(
+            lookup.difference(&uri("spotify:local:Nobody:None:Nothing:99")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_file_without_a_title_goes_by_its_file_name() {
+        let folder = Folder::new("untagged");
+        let name = "Drast - Berlin [qCm17XffCV8]";
+        let listed = "spotify:local:::Drast+-+Berlin+%5BqCm17XffCV8%5D:26";
+        // No tags at all, and a tag whose fields are empty.
+        for (extension, mut bytes) in [("mp3", Vec::new()), ("MP3", id3v2("", "", "", 0))] {
+            let path = folder.0.join(name).with_extension(extension);
+            bytes.extend(cbr_mp3(1_000));
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(get_uri_from_file(&path, extension).unwrap(), uri(listed));
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
