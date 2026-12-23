@@ -499,7 +499,8 @@ impl Player {
 
             // TODO: it would be neat if we could watch for added or modified files in the
             // specified directories, and dynamically update the lookup. Currently, a new player
-            // must be created for any new local files to be playable.
+            // must be created for any new local files to be playable. That rescan reads only the
+            // files added or changed since the last one in this process.
             let local_file_lookup =
                 create_local_file_lookup(config.local_file_directories.as_slice());
 
@@ -1267,9 +1268,18 @@ impl PlayerTrackLoader {
         let entry = self.local_file_lookup.get(&track_uri);
 
         let Some(path) = entry else {
-            error!("Unable to find file path for local file <{track_uri}>");
+            error!(
+                "Unable to find file path for local file <{track_uri}>: {}",
+                self.local_file_lookup
+                    .difference(&track_uri)
+                    .unwrap_or_else(|| "no file has a similar artist, album or title".to_owned())
+            );
             return None;
         };
+
+        if let Some(difference) = self.local_file_lookup.difference(&track_uri) {
+            info!("Playing the only close match for <{track_uri}>: {difference}");
+        }
 
         let src = match File::open(path) {
             Ok(src) => src,
@@ -1311,7 +1321,7 @@ impl PlayerTrackLoader {
         };
 
         let file_size = fs::metadata(path).ok()?.len();
-        let bytes_per_second = (file_size / duration.as_secs()) as usize;
+        let bytes_per_second = (file_size / duration.as_secs().max(1)) as usize;
 
         let stream_loader_controller = StreamLoaderController::from_local_file(file_size);
 

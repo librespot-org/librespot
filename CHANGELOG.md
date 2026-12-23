@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- [playback] Play a local file whose playlist entry differs from it only in percent-encoding, in blanks around its artist, album or title, or by a second of length, when no other file fits as well; find files without a title by their file name, as Spotify lists them; and log which part differs when no file matches
+- [playback] Read each local file once per process, and again only when its size or modification time changes, instead of reading every file in `PlayerConfig::local_file_directories` each time a player is created; and read at most 2 MiB of a file past its leading tags, so a file whose audio can't be found, such as a video, is no longer searched to its end
 - [connect] Picking a track in a list plays that track: an empty `track_uri` (or `track_uid`) sent next to the one that identifies the track is ignored, instead of failing to resolve and playing the first track of the context
 
 ### Added
@@ -21,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [playback] Add `SetQueue` player event, emitting when the queue changes (context loaded, track added to queue, or queue set via Spotify Connect). Gated behind `ConnectConfig::emit_set_queue_events`
 - [examples] Obtain an access token via OAuth to establish a new session and retrieve the stored credentials
 - [playback] Add track's artists to playback loading verbose logs
+- [playback] Make the `local_file` module public, and add `LocalFileLookup::iter`, `len` and `is_empty`, so applications can list the local files the player can play
 
 ### Changed
 
