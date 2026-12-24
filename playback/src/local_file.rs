@@ -5,7 +5,7 @@ use std::{
     fs,
     fs::File,
     io::{self, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
     sync::{LazyLock, Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
@@ -76,8 +76,21 @@ impl LocalFileIndex {
     ) -> LocalFileLookup {
         let mut lookup = LocalFileLookup(HashMap::new());
         let mut seen = HashSet::new();
+        let mut scanned = Vec::new();
 
         for path in directories {
+            // The index outlives this scan, and a relative path names another
+            // file once the working directory changes.
+            let path = match path::absolute(path) {
+                Ok(path) => path,
+                Err(e) => {
+                    warn!("Ignoring local file source {}: {}", path.display(), e);
+                    continue;
+                }
+            };
+
+            scanned.push(path.clone());
+
             if !path.is_dir() {
                 warn!(
                     "Ignoring local file source {}: not a directory",
@@ -86,7 +99,7 @@ impl LocalFileIndex {
                 continue;
             }
 
-            if let Err(e) = self.visit_dir(path, &mut seen, &mut lookup, &mut read) {
+            if let Err(e) = self.visit_dir(&path, &mut seen, &mut lookup, &mut read) {
                 warn!(
                     "Failed to load entries from local file source {}: {}",
                     path.display(),
@@ -95,12 +108,20 @@ impl LocalFileIndex {
             }
         }
 
-        // Forget the files gone from the folders just scanned.
-        self.0.retain(|path, _| {
-            seen.contains(path) || !directories.iter().any(|dir| path.starts_with(dir))
-        });
+        self.forget_missing(&seen, &scanned);
 
         lookup
+    }
+
+    /// Forgets the files gone from the folders just scanned. A folder that
+    /// could not be listed to its end leaves files unseen that are still
+    /// there, so only those known to be gone are dropped.
+    fn forget_missing(&mut self, seen: &HashSet<PathBuf>, scanned: &[PathBuf]) {
+        self.0.retain(|path, _| {
+            seen.contains(path)
+                || !scanned.iter().any(|dir| path.starts_with(dir))
+                || path.try_exists().unwrap_or(true)
+        });
     }
 
     fn visit_dir(
@@ -151,9 +172,14 @@ impl LocalFileIndex {
             }
         }
 
+        let mut unreadable = false;
         let uri = match read(path, file_extension) {
             Ok(uri) => Some(uri),
             Err(e) => {
+                // The file could not be opened, for want of permission for
+                // example. That can pass without changing the file's size or
+                // modification time, unlike contents that fail to probe.
+                unreadable = e.error.is::<io::Error>();
                 warn!(
                     "Failed to determine URI of local file {}: {}",
                     path.display(),
@@ -164,7 +190,7 @@ impl LocalFileIndex {
         };
 
         match stamp {
-            Some((len, modified)) => {
+            Some((len, modified)) if !unreadable => {
                 self.0.insert(
                     path.to_path_buf(),
                     IndexedFile {
@@ -175,8 +201,8 @@ impl LocalFileIndex {
                 );
             }
             // Without a modification time a change can't be told, so the
-            // file is read on every scan.
-            None => {
+            // file is read on every scan, as is one that can't be opened.
+            _ => {
                 self.0.remove(path);
             }
         }
@@ -501,6 +527,89 @@ mod tests {
         assert!(index.scan(&dirs, read).0.is_empty());
         assert!(index.scan(&dirs, read).0.is_empty());
         assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_is_tried_again() {
+        let folder = Folder::new("denied");
+        let path = folder.0.join("song.mp3");
+        fs::write(&path, "song").unwrap();
+        let dirs = [folder.0.clone()];
+        let mut index = LocalFileIndex::default();
+
+        // The error `BoundedFile::open` ends in. The file itself stays the
+        // same when its permissions are restored.
+        let denied = |_: &Path, _: &str| -> Result<SpotifyUri, Error> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
+        };
+        assert!(index.scan(&dirs, denied).0.is_empty());
+        let lookup = index.scan(&dirs, fake_read);
+        assert_eq!(lookup.get(&local("song", 4)), Some(path.as_path()));
+    }
+
+    #[test]
+    fn opening_a_missing_file_is_an_io_error() {
+        let folder = Folder::new("missing");
+        let error = get_uri_from_file(&folder.0.join("gone.mp3"), "mp3").unwrap_err();
+        assert!(error.error.is::<io::Error>());
+    }
+
+    #[test]
+    fn a_relative_folder_is_indexed_by_absolute_path() {
+        // In the working directory, which the test can't change as other
+        // tests share it.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let relative = PathBuf::from(format!(
+            "librespot-local-file-relative-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&relative).unwrap();
+        let folder = Folder(path::absolute(&relative).unwrap());
+        fs::write(folder.0.join("song.mp3"), "song").unwrap();
+        let mut index = LocalFileIndex::default();
+
+        let lookup = index.scan(std::slice::from_ref(&relative), fake_read);
+        let song = folder.0.join("song.mp3");
+        assert_eq!(lookup.get(&local("song", 4)), Some(song.as_path()));
+        assert!(index.0.keys().all(|path| path.is_absolute()));
+
+        // Pruning finds the entries by the same absolute path.
+        fs::remove_file(&song).unwrap();
+        index.scan(&[relative], fake_read);
+        assert!(index.0.is_empty());
+    }
+
+    #[test]
+    fn a_file_the_walk_did_not_reach_stays_indexed_while_it_exists() {
+        let folder = Folder::new("partial");
+        let kept = folder.0.join("kept.mp3");
+        let gone = folder.0.join("gone.mp3");
+        fs::write(&kept, "kept").unwrap();
+        fs::write(&gone, "gone").unwrap();
+        let mut index = LocalFileIndex::default();
+        index.scan(std::slice::from_ref(&folder.0), fake_read);
+        assert_eq!(index.0.len(), 2);
+
+        // A walk that ended before it reached either file.
+        fs::remove_file(&gone).unwrap();
+        index.forget_missing(&HashSet::new(), std::slice::from_ref(&folder.0));
+        assert_eq!(index.0.keys().collect::<Vec<_>>(), vec![&kept]);
+    }
+
+    #[test]
+    fn a_removed_folder_leaves_the_index() {
+        let folder = Folder::new("removed");
+        let music = folder.0.join("music");
+        fs::create_dir_all(&music).unwrap();
+        fs::write(music.join("song.mp3"), "song").unwrap();
+        let mut index = LocalFileIndex::default();
+        index.scan(std::slice::from_ref(&music), fake_read);
+        assert_eq!(index.0.len(), 1);
+
+        fs::remove_dir_all(&music).unwrap();
+        index.scan(&[music], fake_read);
+        assert!(index.0.is_empty());
     }
 
     #[test]
