@@ -1109,8 +1109,10 @@ impl PlayerTrackLoader {
         };
 
         info!(
-            "Loading <{}> with Spotify URI <{}>",
-            audio_item.name, audio_item.uri
+            "Loading <{}> from <{}> with Spotify URI <{}>",
+            audio_item.name,
+            audio_item.unique_fields.artists_display(),
+            audio_item.uri
         );
 
         // (Most) podcasts seem to support only 96 kbps Ogg Vorbis, so fall back to it
@@ -1394,7 +1396,12 @@ impl PlayerTrackLoader {
 
             let is_explicit = audio_item.is_explicit;
 
-            info!("<{}> ({} ms) loaded", audio_item.name, duration_ms);
+            info!(
+                "<{}> from <{}> ({} ms) loaded",
+                audio_item.name,
+                audio_item.unique_fields.artists_display(),
+                duration_ms
+            );
 
             return Some(PlayerLoadedTrackData {
                 decoder,
