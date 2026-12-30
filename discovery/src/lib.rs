@@ -178,12 +178,37 @@ const DNS_SD_SERVICE_NAME: &str = "_spotify-connect._tcp";
 const TXT_RECORD: [&str; 2] = ["VERSION=1.0", "CPath=/"];
 
 #[cfg(feature = "with-avahi")]
+async fn publish_avahi_service(
+    entry_group: &avahi::EntryGroupProxy<'_>,
+    name: &str,
+    port: u16,
+) -> zbus::Result<()> {
+    entry_group
+        .add_service(
+            -1, // AVAHI_IF_UNSPEC
+            -1, // IPv4 and IPv6
+            0,  // flags
+            name,
+            DNS_SD_SERVICE_NAME, // type
+            "",                  // domain: let the server choose
+            "",                  // host: let the server choose
+            port,
+            &TXT_RECORD.map(str::as_bytes),
+        )
+        .await?;
+
+    entry_group.commit().await?;
+    log::debug!("Committed zeroconf service with name {}", name);
+    Ok(())
+}
+
+#[cfg(feature = "with-avahi")]
 async fn avahi_task(
     name: Cow<'static, str>,
     port: u16,
     entry_group: &mut Option<avahi::EntryGroupProxy<'_>>,
 ) -> Result<(), DiscoveryError> {
-    use self::avahi::{EntryGroupState, ServerProxy};
+    use self::avahi::{EntryGroupState, ServerProxy, ServerState};
     use futures_util::StreamExt;
 
     let conn = zbus::Connection::system().await?;
@@ -232,35 +257,73 @@ async fn avahi_task(
         let avahi_server = ServerProxy::new(&conn).await?;
         log::trace!("Connected to Avahi");
 
+        // Subscribe to Server.StateChanged before calling GetState so no state
+        // transition between the two calls can be missed.
+        let mut server_state_stream = avahi_server.receive_state_changed().await?;
+
         *entry_group = Some(avahi_server.entry_group_new().await?);
 
         let mut entry_group_state_stream = entry_group
-            .as_mut()
+            .as_ref()
             .unwrap()
             .receive_state_changed()
             .await?;
 
-        entry_group
-            .as_mut()
-            .unwrap()
-            .add_service(
-                -1, // AVAHI_IF_UNSPEC
-                -1, // IPv4 and IPv6
-                0,  // flags
-                &name,
-                DNS_SD_SERVICE_NAME, // type
-                "",                  // domain: let the server choose
-                "",                  // host: let the server choose
-                port,
-                &TXT_RECORD.map(|s| s.as_bytes()),
-            )
-            .await?;
-
-        entry_group.as_mut().unwrap().commit().await?;
-        log::debug!("Commited zeroconf service with name {}", &name);
+        // Avahi binds an empty host in AddService to its current host FQDN, so
+        // only publish while the server is Running, and reset + re-publish if
+        // the server later changes state (e.g. hostname collision or rename).
+        let mut published = false;
+        match avahi_server.get_state().await? {
+            ServerState::Running => {
+                publish_avahi_service(entry_group.as_ref().unwrap(), &name, port).await?;
+                published = true;
+            }
+            ServerState::Failure => {
+                log::error!("Avahi server is in failure state");
+            }
+            state => {
+                log::debug!(
+                    "Avahi server is in state {:?}, waiting until it is running",
+                    state
+                );
+            }
+        }
 
         'monitor_service: loop {
             tokio::select! {
+                Some(state_changed) = server_state_stream.next() => {
+                    let (state, error) = match state_changed.args() {
+                        Ok(sc) => (sc.state, sc.error),
+                        Err(e) => {
+                            log::warn!("Error on receiving Server state from Avahi: {}", e);
+                            continue 'monitor_service;
+                        }
+                    };
+                    match state {
+                        ServerState::Running => {
+                            if !published {
+                                publish_avahi_service(entry_group.as_ref().unwrap(), &name, port)
+                                    .await?;
+                                published = true;
+                            }
+                        }
+                        ServerState::Invalid | ServerState::Registering | ServerState::Collision | ServerState::Failure => {
+                            if state == ServerState::Failure {
+                                log::error!("Avahi server failure: {}", error);
+                            }
+                            if published {
+                                if state != ServerState::Failure {
+                                    log::info!(
+                                        "Avahi server state changed to {:?}, resetting zeroconf service",
+                                        state
+                                    );
+                                }
+                                entry_group.as_ref().unwrap().reset().await?;
+                                published = false;
+                            }
+                        }
+                    }
+                }
                 Some(state_changed) = entry_group_state_stream.next() => {
                     let (state, error) = match state_changed.args() {
                         Ok(sc) => (sc.state, sc.error),
@@ -285,7 +348,7 @@ async fn avahi_task(
                             // won't be hit.
                             //
                             // EntryGroup has been withdrawn at this point already!
-                            log::error!("zeroconf collision for name '{}'", &name);
+                            log::error!("zeroconf collision for name '{}'", name);
                             return Err(zbus::Error::Failure(format!("zeroconf collision for name: {name}")).into());
                         }
                         EntryGroupState::Failure => {
@@ -305,6 +368,7 @@ async fn avahi_task(
 
         // Avahi disappeared (or the service was immediately taken over by a
         // new daemon) => drop all handles, and reconnect
+        *entry_group = None;
         log::info!("Avahi disappeared, trying to reconnect");
     }
 }
