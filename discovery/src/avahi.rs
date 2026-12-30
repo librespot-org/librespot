@@ -1,7 +1,7 @@
 #![cfg(feature = "with-avahi")]
 
 #[allow(unused)]
-pub use server::ServerProxy;
+pub use server::{ServerProxy, ServerState};
 
 #[allow(unused)]
 pub use entry_group::{
@@ -9,6 +9,28 @@ pub use entry_group::{
 };
 
 mod server {
+    use serde_repr::Deserialize_repr;
+    use zbus::zvariant;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize_repr)]
+    #[repr(i32)]
+    pub enum ServerState {
+        // Invalid state (initial)
+        Invalid = 0,
+        // Host RRs are being registered
+        Registering = 1,
+        // All host RRs have been established
+        Running = 2,
+        // There is a collision with a host RR, all host RRs have been withdrawn
+        Collision = 3,
+        // Some fatal failure happened, the server is unable to proceed
+        Failure = 4,
+    }
+
+    impl zvariant::Type for ServerState {
+        const SIGNATURE: &'static zvariant::Signature = &zvariant::Signature::I32;
+    }
+
     // This is not the full interface, just the methods we need!
     // Avahi also implements a newer version of the interface ("org.freedesktop.Avahi.Server2"), but
     // the additions are not relevant for us, and the older version is not intended to be deprecated.
@@ -25,11 +47,11 @@ mod server {
         fn entry_group_new(&self);
 
         /// GetState method
-        fn get_state(&self) -> zbus::Result<i32>;
+        fn get_state(&self) -> zbus::Result<ServerState>;
 
         /// StateChanged signal
         #[zbus(signal)]
-        fn state_changed(&self, state: i32, error: &str) -> zbus::Result<()>;
+        fn state_changed(&self, state: ServerState, error: &str) -> zbus::Result<()>;
     }
 }
 
