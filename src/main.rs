@@ -5,7 +5,11 @@ use librespot::playback::mixer::alsamixer::AlsaMixer;
 use librespot::{
     connect::{ConnectConfig, Spirc},
     core::{
-        Session, SessionConfig, authentication::Credentials, cache::Cache, config::DeviceType,
+        Session, SessionConfig,
+        authentication::Credentials,
+        cache::Cache,
+        config::DeviceType,
+        config::{DEFAULT_PLAYPLAY_VERSION, parse_playplay_token},
         version,
     },
     discovery::DnsSdServiceBuilder,
@@ -286,6 +290,8 @@ async fn get_setup() -> Setup {
     const ZEROCONF_INTERFACE: &str = "zeroconf-interface";
     const ZEROCONF_BACKEND: &str = "zeroconf-backend";
     const LOCAL_FILE_DIR: &str = "local-file-dir";
+    const PLAYPLAY_TOKEN: &str = "playplay-token";
+    const PLAYPLAY_VERSION: &str = "playplay-version";
 
     // Mostly arbitrary.
     const AP_PORT_SHORT: &str = "a";
@@ -528,6 +534,18 @@ async fn get_setup() -> Setup {
         "TOKEN",
     )
     .optopt(
+        "",
+        PLAYPLAY_TOKEN,
+        "16-byte PlayPlay token (32 hex digits or 16 raw bytes). Also LIBRESPOT_PLAYPLAY_TOKEN. Enables /playplay/v1/key before legacy AP keys.",
+        "TOKEN",
+    )
+    .optopt(
+        "",
+        PLAYPLAY_VERSION,
+        "PlayPlay license request version field (must match the client the token came from).",
+        "INT",
+    )
+    .optopt(
         OAUTH_PORT_SHORT,
         OAUTH_PORT,
         "The port the oauth redirect server uses 1 - 65535. Ports <= 1024 may require root privileges.",
@@ -765,7 +783,10 @@ async fn get_setup() -> Setup {
         for (k, v) in &env_vars {
             if matches!(
                 k.as_str(),
-                "LIBRESPOT_PASSWORD" | "LIBRESPOT_USERNAME" | "LIBRESPOT_ACCESS_TOKEN"
+                "LIBRESPOT_PASSWORD"
+                    | "LIBRESPOT_USERNAME"
+                    | "LIBRESPOT_ACCESS_TOKEN"
+                    | "LIBRESPOT_PLAYPLAY_TOKEN"
             ) {
                 trace!("\t\t{k}=\"XXXXXXXX\"");
             } else if v.is_empty() {
@@ -806,6 +827,7 @@ async fn get_setup() -> Setup {
                         | USERNAME_SHORT
                         | ACCESS_TOKEN
                         | ACCESS_TOKEN_SHORT
+                        | PLAYPLAY_TOKEN
                 ) {
                     // Don't log creds.
                     trace!("\t\t{opt} \"XXXXXXXX\"");
@@ -1563,6 +1585,29 @@ async fn get_setup() -> Setup {
         }
     };
 
+    let playplay_token = opt_str(PLAYPLAY_TOKEN)
+        .or_else(|| std::env::var("LIBRESPOT_PLAYPLAY_TOKEN").ok())
+        .map(|token| {
+            parse_playplay_token(&token).unwrap_or_else(|why| {
+                error!("Invalid --{PLAYPLAY_TOKEN}: {why}");
+                exit(1);
+            })
+        });
+
+    let playplay_version = opt_str(PLAYPLAY_VERSION)
+        .map(|version| match version.parse::<i32>() {
+            Ok(value) => value,
+            Err(_) => {
+                error!("Invalid --{PLAYPLAY_VERSION}: expected a signed 32-bit integer");
+                exit(1);
+            }
+        })
+        .unwrap_or(DEFAULT_PLAYPLAY_VERSION);
+
+    if playplay_token.is_some() {
+        info!("PlayPlay key requests enabled (version {playplay_version})");
+    }
+
     let session_config = SessionConfig {
         device_id: device_id(&connect_config.name),
         proxy: opt_str(PROXY).or_else(|| std::env::var("http_proxy").ok()).map(
@@ -1592,9 +1637,11 @@ async fn get_setup() -> Setup {
                 exit(1);
             }
         }),
-		tmp_dir,
-		autoplay,
-		..SessionConfig::default()
+        tmp_dir,
+        autoplay,
+        playplay_token,
+        playplay_version,
+        ..SessionConfig::default()
     };
 
     let player_config = {

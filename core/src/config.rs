@@ -21,6 +21,9 @@ pub fn os_version() -> String {
     sysinfo::System::os_version().unwrap_or("0".into())
 }
 
+/// Default PlayPlay `version` field when none is configured (matches the ghost patch baseline).
+pub const DEFAULT_PLAYPLAY_VERSION: i32 = 2;
+
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     pub client_id: String,
@@ -29,6 +32,29 @@ pub struct SessionConfig {
     pub ap_port: Option<u16>,
     pub tmp_dir: PathBuf,
     pub autoplay: Option<bool>,
+    /// When set, keys are requested via spclient `/playplay/v1/key/...` before the legacy AP path.
+    pub playplay_token: Option<[u8; 16]>,
+    pub playplay_version: i32,
+}
+
+/// Parses a 16-byte PlayPlay token from 32 hex digits or a raw 16-byte string.
+pub fn parse_playplay_token(value: &str) -> Result<[u8; 16], &'static str> {
+    let value = value.trim();
+    if value.len() == 32 {
+        let decoded = data_encoding::HEXLOWER
+            .decode(value.as_bytes())
+            .map_err(|_| "invalid hex")?;
+        decoded
+            .try_into()
+            .map_err(|_| "expected 16 bytes after hex decode")
+    } else if value.len() == 16 {
+        value
+            .as_bytes()
+            .try_into()
+            .map_err(|_| "invalid token bytes")
+    } else {
+        Err("playplay token must be 32 hex digits or 16 raw bytes")
+    }
 }
 
 impl SessionConfig {
@@ -48,6 +74,8 @@ impl SessionConfig {
             ap_port: None,
             tmp_dir: std::env::temp_dir(),
             autoplay: None,
+            playplay_token: None,
+            playplay_version: DEFAULT_PLAYPLAY_VERSION,
         }
     }
 }

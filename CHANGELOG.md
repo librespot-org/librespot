@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [core] Ask for audio keys one at a time and at least 200 ms apart. After Spotify refuses one with code 2, wait 3, then 5, then 10 seconds before asking again, up to seven retries, so a burst of requests no longer prolongs a run of refusals (#1649)
 - [playback] Stop instead of skipping through the queue when Spotify refuses a track's audio key, and do not probe the encrypted file as audio
+- [core] Optional PlayPlay key requests via `--playplay-token` / `LIBRESPOT_PLAYPLAY_TOKEN` and `--playplay-version`, with legacy AP key fallback when PlayPlay is unset or fails
 - [connect] Picking a track in a list plays that track: an empty `track_uri` (or `track_uid`) sent next to the one that identifies the track is ignored, instead of failing to resolve and playing the first track of the context
 
 ### Added

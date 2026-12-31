@@ -2,13 +2,21 @@ use std::{collections::HashMap, future::Future, io::Write, sync::Arc, time::Dura
 
 use byteorder::{BigEndian, ByteOrder, WriteBytesExt};
 use bytes::Bytes;
+use http::Method;
+use librespot_protocol::playplay::{
+    ContentType, Interactivity, PlayPlayLicenseRequest, PlayPlayLicenseResponse,
+};
+use protobuf::Message;
 use thiserror::Error;
+use time::OffsetDateTime;
 use tokio::{
     sync::{Mutex, oneshot},
     time::Instant,
 };
 
 use crate::{Error, FileId, SpotifyId, packet::PacketType, util::SeqGenerator};
+
+mod playplay;
 
 #[derive(Debug, Hash, PartialEq, Eq, Copy, Clone)]
 pub struct AudioKey(pub [u8; 16]);
@@ -28,6 +36,8 @@ pub enum AudioKeyError {
     Timeout,
     #[error("audio key requests are backing off after a refusal")]
     BackingOff,
+    #[error("playplay license response invalid")]
+    PlayPlay,
 }
 
 impl From<AudioKeyError> for Error {
@@ -39,6 +49,7 @@ impl From<AudioKeyError> for Error {
             AudioKeyError::Packet(_) => Error::unimplemented(err),
             AudioKeyError::Timeout => Error::aborted(err),
             AudioKeyError::BackingOff => Error::resource_exhausted(err),
+            AudioKeyError::PlayPlay => Error::unavailable(err),
         }
     }
 }
@@ -96,8 +107,16 @@ impl AudioKeyManager {
     /// returned. A key that arrives ends the wait. Any other refusal is
     /// returned at once.
     pub async fn request(&self, track: SpotifyId, file: FileId) -> Result<AudioKey, Error> {
+        if self.session().config().playplay_token.is_some() {
+            match self.request_playplay(file).await {
+                Ok(key) => return Ok(key),
+                Err(e) => {
+                    warn!("PlayPlay key request failed ({e}), falling back to legacy AP keys");
+                }
+            }
+        }
         let pacer = self.pacer();
-        pacer.request(|| self.request_now(track, file)).await
+        pacer.request(|| self.request_legacy_ap(track, file)).await
     }
 
     /// Requests the audio key of `file` once, for a caller that can do
@@ -107,7 +126,9 @@ impl AudioKeyManager {
     /// instead of asking, and a refusal is returned without asking again.
     pub async fn try_request(&self, track: SpotifyId, file: FileId) -> Result<AudioKey, Error> {
         let pacer = self.pacer();
-        pacer.ask(false, || self.request_now(track, file)).await
+        pacer
+            .ask(false, || self.request_legacy_ap(track, file))
+            .await
     }
 
     /// Whether the session is waiting after a refused key before it asks
@@ -120,7 +141,42 @@ impl AudioKeyManager {
         self.lock(|inner| inner.pacer.clone())
     }
 
-    async fn request_now(&self, track: SpotifyId, file: FileId) -> Result<AudioKey, Error> {
+    async fn request_playplay(&self, file: FileId) -> Result<AudioKey, Error> {
+        let session = self.session();
+        let (token, playplay_version) = {
+            let config = session.config();
+            (
+                config.playplay_token.ok_or(AudioKeyError::PlayPlay)?,
+                config.playplay_version,
+            )
+        };
+
+        let request = PlayPlayLicenseRequest {
+            version: Some(playplay_version),
+            token: Some(token.to_vec()),
+            content_type: Some(ContentType::AUDIO_TRACK.into()),
+            interactivity: Some(Interactivity::INTERACTIVE.into()),
+            timestamp: Some(OffsetDateTime::now_utc().unix_timestamp()),
+            ..Default::default()
+        };
+
+        let endpoint = format!("/playplay/v1/key/{}", file.to_base16());
+        let response = tokio::time::timeout(
+            Duration::from_secs(15),
+            session.spclient().request_with_protobuf(
+                &Method::POST,
+                &endpoint,
+                None,
+                &request,
+            ),
+        )
+        .await
+        .map_err(|_| AudioKeyError::Timeout)??;
+
+        decode_playplay_license(&response, &file)
+    }
+
+    async fn request_legacy_ap(&self, track: SpotifyId, file: FileId) -> Result<AudioKey, Error> {
         let (tx, rx) = oneshot::channel();
 
         let seq = self.lock(move |inner| {
@@ -153,6 +209,15 @@ impl AudioKeyManager {
 
         self.session().send_packet(PacketType::RequestKey, data)
     }
+}
+
+fn decode_playplay_license(response: &[u8], file: &FileId) -> Result<AudioKey, Error> {
+    let response = PlayPlayLicenseResponse::parse_from_bytes(response)?;
+    let key: &[u8; 16] = response
+        .obfuscated_key()
+        .try_into()
+        .map_err(|_| AudioKeyError::PlayPlay)?;
+    Ok(AudioKey(playplay::deobfuscate(key, &file.0)))
 }
 
 /// The shortest time between two audio key requests.
@@ -592,7 +657,21 @@ mod tests {
         let track = SpotifyId::from_raw(&[0; 16]).unwrap();
         let file = FileId([0; 20]);
 
-        assert!(manager.request_now(track, file).await.is_err());
+        assert!(manager.request_legacy_ap(track, file).await.is_err());
         manager.lock(|inner| assert!(inner.pending.is_empty()));
+    }
+
+    #[test]
+    fn decodes_playplay_license_response() {
+        let response = PlayPlayLicenseResponse {
+            obfuscated_key: Some(vec![0; 16]),
+            ..Default::default()
+        };
+        let key =
+            decode_playplay_license(&response.write_to_bytes().unwrap(), &FileId([0; 20])).unwrap();
+        assert_eq!(
+            data_encoding::HEXLOWER.encode(&key.0),
+            "6a9987e23854ca6eaca1bf101a13b980"
+        );
     }
 }
