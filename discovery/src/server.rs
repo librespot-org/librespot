@@ -288,6 +288,41 @@ impl RequestHandler {
     }
 }
 
+/// Bind the discovery listener to `address`.
+///
+/// On non-Windows systems `address` is the IPv6 unspecified address, which gives a dual-stack
+/// socket. When IPv6 is disabled at the kernel level that bind fails with `EAFNOSUPPORT`, so in
+/// that case fall back to an IPv4-only socket instead of leaving discovery unavailable.
+fn bind_discovery_listener(address: SocketAddr, port: u16) -> std::io::Result<TcpListener> {
+    bind_with_ipv4_fallback(address, port, TcpListener::bind)
+}
+
+fn bind_with_ipv4_fallback(
+    address: SocketAddr,
+    port: u16,
+    mut bind: impl FnMut(SocketAddr) -> std::io::Result<TcpListener>,
+) -> std::io::Result<TcpListener> {
+    match bind(address) {
+        Err(e) if address.is_ipv6() && is_address_family_unsupported(&e) => {
+            warn!("Could not bind discovery server to [::]:{port} ({e}), falling back to IPv4");
+            bind(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port))
+        }
+        other => other,
+    }
+}
+
+fn is_address_family_unsupported(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    // EAFNOSUPPORT: 97 on Linux, 47 on the BSD-derived systems (macOS, FreeBSD, ...).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let eafnosupport = 97;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let eafnosupport = 47;
+    e.raw_os_error() == Some(eafnosupport)
+}
+
 pub(crate) enum DiscoveryServerCmd {
     Shutdown,
 }
@@ -313,7 +348,7 @@ impl DiscoveryServer {
 
         let (close_tx, close_rx) = oneshot::channel();
 
-        let listener = match TcpListener::bind(address) {
+        let listener = match bind_discovery_listener(address, *port) {
             Ok(listener) => listener,
             Err(e) => {
                 warn!("Discovery server failed to start: {e}");
@@ -385,6 +420,59 @@ impl DiscoveryServer {
         } else {
             let _ = task_handle.await;
             log::debug!("Discovery server stopped");
+        }
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+    use std::io;
+
+    fn eafnosupport() -> io::Error {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        return io::Error::from_raw_os_error(97);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        return io::Error::from_raw_os_error(47);
+    }
+
+    #[test]
+    fn falls_back_to_ipv4_when_ipv6_is_unsupported() {
+        let v6 = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0);
+        let mut tried = Vec::new();
+        let listener = bind_with_ipv4_fallback(v6, 0, |addr| {
+            tried.push(addr);
+            if addr.is_ipv6() {
+                Err(eafnosupport())
+            } else {
+                TcpListener::bind(addr)
+            }
+        })
+        .expect("ipv4 fallback should bind");
+        assert_eq!(tried.len(), 2);
+        assert!(tried[0].is_ipv6());
+        assert!(tried[1].is_ipv4());
+        assert!(listener.local_addr().unwrap().is_ipv4());
+    }
+
+    #[test]
+    fn does_not_fall_back_on_other_errors() {
+        let v6 = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0);
+        let mut calls = 0;
+        let err = bind_with_ipv4_fallback(v6, 0, |_| {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::AddrInUse))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn binds_ipv6_when_available() {
+        let v6 = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0);
+        if let Ok(listener) = bind_discovery_listener(v6, 0) {
+            assert!(listener.local_addr().unwrap().is_ipv6());
         }
     }
 }
